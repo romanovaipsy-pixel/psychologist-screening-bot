@@ -520,7 +520,15 @@ def send_document(chat, filename, content, caption=None):
         raise RuntimeError("Telegram sendDocument failed")
 
 def keyboard(options, prefix):
-    return {"inline_keyboard": [[{"text": t, "callback_data": f"{prefix}:{i}"}] for i,t in enumerate(options)]}
+    return {
+        "inline_keyboard": [
+            [
+                {"text": str(options[i]), "callback_data": f"{prefix}:{i}"}
+                for i in range(start, min(start + 2, len(options)))
+            ]
+            for start in range(0, len(options), 2)
+        ]
+    }
 
 def send_menu(chat, prompt="Выберите опросник или запись:"):
     send(chat, prompt, {"inline_keyboard":[
@@ -549,9 +557,13 @@ def begin(chat, kind, share=False, user=None):
 def ask(chat):
     s=sessions[chat]; i=s["index"]
     if s["kind"]=="d":
-        send(chat, f"Утверждение {i+1} из 21. Выберите наиболее подходящее:", keyboard(BDI[i],"ans"))
+        choices = BDI[i]
+        prompt = f"Вопрос {i+1} из 21. Выберите наиболее подходящее утверждение:"
     else:
-        send(chat, f"Симптом {i+1} из 21: {BAI_ITEMS[i]}\nНасколько он беспокоил вас?", keyboard(BAI_CHOICES,"ans"))
+        choices = BAI_CHOICES
+        prompt = f"Симптом {i+1} из 21: {BAI_ITEMS[i]}\nНасколько он беспокоил вас?"
+    options_text = "\n".join(f"{number}. {choice}" for number, choice in enumerate(choices))
+    send(chat, f"{prompt}\n\n{options_text}", keyboard(("0", "1", "2", "3"), "ans"))
 
 def anxiety_level(score):
     if score <= 21: return "незначительный уровень тревоги по ключу этой версии"
