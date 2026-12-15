@@ -1,8 +1,15 @@
 import os
 import json
+import re
+import sqlite3
+import csv
+import io
+import secrets
 import urllib.request
 import urllib.parse
 import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 TOKEN = os.environ.get("BOT_TOKEN")
 if not TOKEN:
@@ -12,6 +19,23 @@ CONTACT = "https://t.me/psychologist_romanovaI"
 # The practitioner must start this bot first so Telegram permits bot-to-user messages.
 # Map this ID to the practitioner's profile account.
 PRACTITIONER_CHAT_ID = 219485200
+STATS_DB_PATH = Path(os.environ.get("STATS_DB_PATH", "data/bot_stats.sqlite3"))
+try:
+    COHORT_HOURS = max(1, int(os.environ.get("COHORT_HOURS", "24")))
+except ValueError:
+    COHORT_HOURS = 24
+COHORT_SECONDS = COHORT_HOURS * 3600
+try:
+    RETENTION_DAYS = max(1, int(os.environ.get("LEAD_RETENTION_DAYS", "30")))
+except ValueError:
+    RETENTION_DAYS = 30
+RETENTION_SECONDS = RETENTION_DAYS * 24 * 3600
+STATS_TZ = timezone(timedelta(hours=3), "MSK")
+
+# Identifiable funnel records require the user's explicit consent. Test answers
+# and scores are never written to the statistics database.
+analytics_opt_in = set()
+journeys = {}
 
 # Each answer stores its scoring value privately; only its text is sent to the user.
 BDI = [
@@ -41,6 +65,413 @@ BAI_ITEMS = ["Ощущение онемения или покалывания в
 BAI_CHOICES = ("Совсем не беспокоил","Слегка. Не слишком меня беспокоил","Умеренно. Это было неприятно, но я мог(ла) это переносить","Очень сильно. Я с трудом мог(ла) это выносить")
 sessions = {}
 
+EVENT_LABELS = {
+    "start": "запустили бота",
+    "test_started": "начали тест",
+    "test_completed": "завершили тест",
+    "test_cancelled": "остановили опрос",
+    "menu_opened": "открыли меню",
+    "booking_intent": "нажали кнопку записи",
+    "booking_confirmed": "запись подтверждена Ириной",
+}
+
+STAGE_LABELS = {
+    "started": "запустил бота",
+    "test_started": "начал опрос",
+    "test_cancelled": "остановил опрос",
+    "test_completed": "завершил опрос",
+    "booking_clicked": "нажал кнопку записи",
+    "booking_confirmed": "запись подтверждена",
+}
+
+
+def init_stats_db():
+    STATS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS daily_stats (
+                day TEXT NOT NULL,
+                source TEXT NOT NULL,
+                event TEXT NOT NULL,
+                count INTEGER NOT NULL,
+                PRIMARY KEY (day, source, event)
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS tracked_people (
+                telegram_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                source TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                consented_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                test_completed_at INTEGER,
+                booking_clicked_at INTEGER,
+                booking_confirmed_at INTEGER
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )"""
+        )
+        columns = {row[1] for row in db.execute("PRAGMA table_info(tracked_people)")}
+        for column in ("test_completed_at", "booking_clicked_at", "booking_confirmed_at"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE tracked_people ADD COLUMN {column} INTEGER")
+
+
+def delete_expired_people():
+    init_stats_db()
+    now = int(time.time())
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute("DELETE FROM tracked_people WHERE expires_at <= ?", (now,))
+
+
+def load_person(telegram_id):
+    init_stats_db()
+    now = int(time.time())
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        row = db.execute(
+            """SELECT telegram_id, username, first_name, source, stage, consented_at,
+                      created_at, updated_at, expires_at, test_completed_at,
+                      booking_clicked_at, booking_confirmed_at
+               FROM tracked_people WHERE telegram_id = ? AND expires_at > ?""",
+            (telegram_id, now),
+        ).fetchone()
+    if not row:
+        return None
+    keys = ("telegram_id", "username", "first_name", "source", "stage",
+            "consented_at", "created_at", "updated_at", "expires_at",
+            "test_completed_at", "booking_clicked_at", "booking_confirmed_at")
+    return dict(zip(keys, row))
+
+
+def save_person(telegram_id, stage, source=None, user=None):
+    if telegram_id not in analytics_opt_in:
+        return
+    journey = journeys.setdefault(telegram_id, {})
+    user = user or journey.get("user", {})
+    source = source or journey.get("source", "direct")
+    now = int(time.time())
+    if stage == "test_completed" and not journey.get("test_completed_at"):
+        journey["test_completed_at"] = now
+    if stage == "booking_clicked" and not journey.get("booking_clicked_at"):
+        journey["booking_clicked_at"] = now
+    delete_expired_people()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute(
+            """INSERT INTO tracked_people
+               (telegram_id, username, first_name, source, stage, consented_at,
+                created_at, updated_at, expires_at, test_completed_at,
+                booking_clicked_at, booking_confirmed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(telegram_id) DO UPDATE SET
+                 username = excluded.username,
+                 first_name = excluded.first_name,
+                 source = excluded.source,
+                 stage = excluded.stage,
+                 updated_at = excluded.updated_at,
+                 test_completed_at = COALESCE(tracked_people.test_completed_at, excluded.test_completed_at),
+                 booking_clicked_at = COALESCE(tracked_people.booking_clicked_at, excluded.booking_clicked_at),
+                 booking_confirmed_at = COALESCE(tracked_people.booking_confirmed_at, excluded.booking_confirmed_at)""",
+            (
+                telegram_id,
+                user.get("username"),
+                user.get("first_name", ""),
+                source,
+                stage,
+                now,
+                now,
+                now,
+                now + RETENTION_SECONDS,
+                journey.get("test_completed_at"),
+                journey.get("booking_clicked_at"),
+                journey.get("booking_confirmed_at"),
+            ),
+        )
+    journey.update({"source": source, "stage": stage, "user": user})
+
+
+def forget_person(telegram_id):
+    init_stats_db()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute("DELETE FROM tracked_people WHERE telegram_id = ?", (telegram_id,))
+    analytics_opt_in.discard(telegram_id)
+    journeys.pop(telegram_id, None)
+
+
+def get_setting(key):
+    init_stats_db()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        row = db.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_setting(key, value):
+    init_stats_db()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        if value is None:
+            db.execute("DELETE FROM bot_settings WHERE key = ?", (key,))
+        else:
+            db.execute(
+                "INSERT INTO bot_settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(value)),
+            )
+
+
+def ensure_tracking(telegram_id):
+    now = int(time.time())
+    if telegram_id in analytics_opt_in and telegram_id in journeys:
+        if journeys[telegram_id].get("expires_at", now + 1) > now:
+            return True
+        analytics_opt_in.discard(telegram_id)
+        journeys.pop(telegram_id, None)
+    try:
+        person = load_person(telegram_id)
+    except Exception as e:
+        print("Statistics read error:", type(e).__name__, flush=True)
+        return False
+    if not person:
+        return False
+    analytics_opt_in.add(telegram_id)
+    journeys[telegram_id] = {
+        "source": person["source"],
+        "stage": person["stage"],
+        "user": {
+            "id": person["telegram_id"],
+            "username": person["username"],
+            "first_name": person["first_name"],
+        },
+        "expires_at": person["expires_at"],
+        "test_completed_at": person["test_completed_at"],
+        "booking_clicked_at": person["booking_clicked_at"],
+        "booking_confirmed_at": person["booking_confirmed_at"],
+    }
+    return True
+
+
+def record_stat(event, source):
+    day = datetime.now(STATS_TZ).date().isoformat()
+    init_stats_db()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute(
+            """INSERT INTO daily_stats(day, source, event, count)
+               VALUES (?, ?, ?, 1)
+               ON CONFLICT(day, source, event)
+               DO UPDATE SET count = count + 1""",
+            (day, source, event),
+        )
+
+
+def track_event(chat, event, stage=None):
+    try:
+        if not ensure_tracking(chat):
+            return
+        source = journeys[chat]["source"]
+        record_stat(event, source)
+        save_person(chat, stage or journeys[chat]["stage"], source)
+    except Exception as e:
+        print("Statistics write error:", type(e).__name__, flush=True)
+
+
+def touch_journey(chat, stage=None):
+    try:
+        if not ensure_tracking(chat):
+            return
+        save_person(chat, stage or journeys[chat]["stage"])
+    except Exception as e:
+        print("Statistics write error:", type(e).__name__, flush=True)
+
+
+def start_source(text):
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        return "direct"
+    source = parts[1].strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", source):
+        return source.lower()
+    return "other"
+
+
+def daily_stats_text():
+    day = datetime.now(STATS_TZ).date().isoformat()
+    init_stats_db()
+    delete_expired_people()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        rows = db.execute(
+            "SELECT source, event, count FROM daily_stats WHERE day = ? ORDER BY source, event",
+            (day,),
+        ).fetchall()
+        now = int(time.time())
+        cutoff = now - COHORT_SECONDS
+        people = db.execute(
+            """SELECT telegram_id, username, first_name, source, stage, updated_at,
+                      test_completed_at, booking_clicked_at, booking_confirmed_at
+               FROM tracked_people WHERE expires_at > ?
+                 AND updated_at <= ? AND booking_confirmed_at IS NULL
+               ORDER BY updated_at DESC""",
+            (now, cutoff),
+        ).fetchall()
+        booking_clicks = db.execute(
+            "SELECT COUNT(*) FROM tracked_people WHERE expires_at > ? AND booking_clicked_at IS NOT NULL AND booking_confirmed_at IS NULL",
+            (now,),
+        ).fetchone()[0]
+
+    lines = [
+        f"Статистика за сегодня (Москва, {day}). Счётчики и список учитывают только согласившихся; ответы, баллы и вид опросника в статистике не сохраняются.",
+    ]
+    if rows:
+        lines.append("\nСобытия за сегодня:")
+        for source, event, count in rows:
+            lines.append(f"• {source}: {EVENT_LABELS.get(event, event)} — {count}")
+    else:
+        lines.append("\nСобытий за сегодня пока нет.")
+
+    groups = [
+        ("Запустили бота, но не начали тест", "not_started"),
+        ("Начали тест, но не завершили", "incomplete"),
+        ("Завершили тест, запись не подтверждена", "completed_unbooked"),
+    ]
+    stage_labels = {
+        "started": "старт",
+        "test_started": "тест начат",
+        "test_cancelled": "тест остановлен",
+        "test_completed": "тест завершён",
+    }
+    for title, cohort_name in groups:
+        if cohort_name == "not_started":
+            cohort = [person for person in people if person[4] == "started" and person[6] is None]
+        elif cohort_name == "incomplete":
+            cohort = [person for person in people if person[4] in {"test_started", "test_cancelled"} and person[6] is None]
+        else:
+            cohort = [person for person in people if person[6] is not None]
+        lines.append(f"\n{title} без активности не менее {COHORT_HOURS} ч.: {len(cohort)}")
+        for telegram_id, username, first_name, source, stage, updated_at, completed_at, clicked_at, confirmed_at in cohort:
+            display = f"@{username}" if username else (first_name or "без имени")
+            last_seen = datetime.fromtimestamp(updated_at, STATS_TZ).strftime("%d.%m %H:%M МСК")
+            details = f"{stage_labels.get(stage, stage)} | {source} | {last_seen}"
+            if cohort_name == "completed_unbooked":
+                details = f"запись {'нажата, но не подтверждена' if clicked_at else 'не нажата'} | {source} | {last_seen}"
+            lines.append(f"• {display} | ID {telegram_id} | {details}")
+    lines.append(
+        f"\nНажали кнопку записи и не имеют подтверждённой записи (за срок хранения): {booking_clicks}. "
+        "Нажатие на кнопку не доказывает, что человек написал или записался. Подтвердите реальную запись командой /booked <Telegram_ID>."
+    )
+    return "\n".join(lines)
+
+
+def spreadsheet_cell(value):
+    value = "" if value is None else str(value)
+    if value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+def csv_bytes(headers, rows):
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, delimiter=";")
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([spreadsheet_cell(value) for value in row])
+    return buffer.getvalue().encode("utf-8-sig")
+
+
+def stats_export_files():
+    day = datetime.now(STATS_TZ).date().isoformat()
+    now = int(time.time())
+    cutoff = now - COHORT_SECONDS
+    init_stats_db()
+    delete_expired_people()
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        events = db.execute(
+            "SELECT day, source, event, count FROM daily_stats WHERE day = ? ORDER BY source, event",
+            (day,),
+        ).fetchall()
+        people = db.execute(
+            """SELECT telegram_id, username, first_name, source, stage, updated_at,
+                      test_completed_at, booking_clicked_at
+               FROM tracked_people WHERE expires_at > ?
+                 AND updated_at <= ? AND booking_confirmed_at IS NULL
+               ORDER BY updated_at DESC""",
+            (now, cutoff),
+        ).fetchall()
+
+    leads = []
+    cohort_labels = {
+        "not_started": "Запустил бота, не начал тест",
+        "incomplete": "Начал тест, не завершил",
+        "completed_unbooked": "Завершил тест, запись не подтверждена",
+    }
+    for person in people:
+        telegram_id, username, first_name, source, stage, updated_at, completed_at, clicked_at = person
+        if completed_at is not None:
+            cohort = "completed_unbooked"
+            funnel_stage = "запись нажата, но не подтверждена" if clicked_at else "кнопка записи не нажата"
+        elif stage == "started":
+            cohort = "not_started"
+            funnel_stage = "старт"
+        elif stage in {"test_started", "test_cancelled"}:
+            cohort = "incomplete"
+            funnel_stage = "опрос остановлен" if stage == "test_cancelled" else "опрос начат"
+        else:
+            continue
+        last_activity = datetime.fromtimestamp(updated_at, STATS_TZ).strftime("%d.%m.%Y %H:%M МСК")
+        leads.append((
+            cohort_labels[cohort], telegram_id, username or "", first_name or "",
+            source, funnel_stage, "да" if clicked_at else "нет", last_activity,
+        ))
+
+    event_rows = [
+        (event_day, source, EVENT_LABELS.get(event, event), count)
+        for event_day, source, event, count in events
+    ]
+    return [
+        (
+            f"funnel_{day}.csv",
+            "Лиды с согласием на статистику; ответы, баллы и вид теста не сохраняются.",
+            csv_bytes(
+                ("Группа", "Telegram ID", "Username", "Имя", "Источник", "Этап", "Кнопка записи нажата", "Последняя активность"),
+                leads,
+            ),
+        ),
+        (
+            f"events_{day}.csv",
+            "Обезличенные агрегированные события за сегодня по источникам.",
+            csv_bytes(("Дата", "Источник", "Событие", "Количество"), event_rows),
+        ),
+    ]
+
+
+def send_long(chat, text, limit=3500):
+    chunk = ""
+    for line in text.splitlines():
+        if chunk and len(chunk) + len(line) + 1 > limit:
+            send(chat, chunk)
+            chunk = ""
+        chunk += ("\n" if chunk else "") + line
+    if chunk:
+        send(chat, chunk)
+
+
+def mark_booked(telegram_id):
+    person = load_person(telegram_id)
+    if not person:
+        return False
+    now = int(time.time())
+    with sqlite3.connect(STATS_DB_PATH) as db:
+        db.execute(
+            "UPDATE tracked_people SET stage = 'booking_confirmed', updated_at = ?, booking_confirmed_at = ? WHERE telegram_id = ?",
+            (now, now, telegram_id),
+        )
+    record_stat("booking_confirmed", person["source"])
+    return True
+
 def call(method, data=None):
     body = urllib.parse.urlencode(data or {}).encode()
     req = urllib.request.Request(API + method, data=body)
@@ -52,10 +483,54 @@ def send(chat, text, markup=None):
     if markup: d["reply_markup"] = json.dumps(markup, ensure_ascii=False)
     call("sendMessage", d)
 
+
+def send_document(chat, filename, content, caption=None):
+    boundary = "----BotBoundary" + secrets.token_hex(16)
+    parts = []
+    fields = {"chat_id": str(chat)}
+    if caption:
+        fields["caption"] = caption
+    for name, value in fields.items():
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+            "Content-Type: text/csv; charset=utf-8\r\n\r\n"
+        ).encode("utf-8")
+        + content
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("ascii"))
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        API + "sendDocument",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as response:
+        result = json.loads(response.read())
+    if not result.get("ok"):
+        raise RuntimeError("Telegram sendDocument failed")
+
 def keyboard(options, prefix):
     return {"inline_keyboard": [[{"text": t, "callback_data": f"{prefix}:{i}"}] for i,t in enumerate(options)]}
 
+def send_menu(chat, prompt="Выберите опросник или запись:"):
+    send(chat, prompt, {"inline_keyboard":[
+        [{"text":"Опросник о депрессивных симптомах","callback_data":"start:d"}],
+        [{"text":"Опросник тревоги","callback_data":"start:a"}],
+        [{"text":"Записаться к психологу","callback_data":"booking"}],
+    ]})
+
 def begin(chat, kind, share=False, user=None):
+    track_event(chat, "test_started", "test_started")
     user = user or {}
     sessions[chat] = {
         "kind": kind,
@@ -85,6 +560,7 @@ def anxiety_level(score):
 
 def result(chat):
     s=sessions.pop(chat); score=sum(s["answers"]); kind=s["kind"]
+    track_event(chat, "test_completed", "test_completed")
     if kind=="d":
         if score<=9: level="по ключу этой версии — отсутствие депрессивных симптомов"
         elif score<=15: level="по ключу этой версии — легкий уровень"
@@ -131,39 +607,185 @@ def result(chat):
             }, ensure_ascii=False)
         })
     text += "\n\nЕсли хотите, можно записаться на разбор результата."
-    send(chat,text,{"inline_keyboard":[[{"text":"Записаться на разбор результатов","url":CONTACT}],[{"text":"Пройти другой опрос","callback_data":"menu"}]]})
+    send(chat,text,{"inline_keyboard":[
+        [{"text":"Записаться на разбор результатов","callback_data":"booking"}],
+        [{"text":"Пройти другой опрос","callback_data":"menu"}],
+    ]})
 
 def handle(update):
     if "message" in update:
         m=update["message"]; chat=m["chat"]["id"]; txt=m.get("text","")
-        if txt.startswith("/start"):
-            send(chat,"Здравствуйте! Здесь можно пройти скрининговые опросники. Они не ставят диагноз и не заменяют консультацию. Ответы не сохраняются после завершения или отмены.", {"inline_keyboard":[[{"text":"Опросник о депрессивных симптомах","callback_data":"start:d"}],[{"text":"Опросник тревоги","callback_data":"start:a"}]]})
-        elif txt.startswith("/cancel"):
-            sessions.pop(chat,None); send(chat,"Опрос остановлен; ответы удалены. /start — начать заново.")
+        command = txt.split(maxsplit=1)[0].split("@", 1)[0] if txt else ""
+        if command == "/start":
+            sessions.pop(chat, None)
+            source = start_source(txt)
+            if ensure_tracking(chat):
+                # Preserve the original campaign source and existing consent until its expiry.
+                track_event(chat, "start", journeys[chat]["stage"])
+                send_menu(chat, "Здравствуйте! Выберите опросник или запись:")
+                return
+            send(
+                chat,
+                "Здравствуйте! Здесь можно пройти скрининговые опросники. Это не диагноз и не замена консультации. Ответы обрабатываются во время прохождения и удаляются после завершения или отмены.\n\n"
+                f"Статистика включается только с вашего согласия. Ирина увидит Telegram ID, имя/@username, источник перехода и этап: запуск, начало/завершение опроса или нажатие записи. Вид опросника, ответы и баллы в статистике не сохраняются. Запись хранится {RETENTION_DAYS} дней с момента согласия; /delete_me удалит личную запись раньше. Можно продолжить без статистики.",
+                {"inline_keyboard":[
+                    [{"text":"Согласен(на) на учёт моих данных","callback_data":f"analytics:yes:{source}"}],
+                    [{"text":"Без статистики / удалить мою запись","callback_data":"analytics:no"}],
+                ]},
+            )
+        elif command == "/bind_stats_group":
+            sender_id = m.get("from", {}).get("id")
+            chat_type = m["chat"].get("type")
+            if sender_id != PRACTITIONER_CHAT_ID:
+                send(chat, "Привязать группу может только владелец бота.")
+            elif chat_type not in {"group", "supergroup"}:
+                send(chat, "Откройте нужную закрытую группу и отправьте там /bind_stats_group.")
+            else:
+                try:
+                    member_count = call("getChatMemberCount", {"chat_id": chat}).get("result")
+                except Exception as e:
+                    print("Group check error:", type(e).__name__, flush=True)
+                    member_count = None
+                if m["chat"].get("username"):
+                    send(chat, "Для отчётов используйте закрытую группу без публичного username.")
+                elif member_count != 2:
+                    send(chat, "Не привязал группу: сейчас в ней должно быть ровно два участника — вы и бот.")
+                else:
+                    set_setting("stats_group_id", chat)
+                    send(chat, "Группа привязана. Команды /stats и /stats_file будут выводить отчёты сюда.")
+        elif command == "/unbind_stats_group":
+            sender_id = m.get("from", {}).get("id")
+            bound_group_id = get_setting("stats_group_id")
+            if sender_id != PRACTITIONER_CHAT_ID or chat not in {PRACTITIONER_CHAT_ID, int(bound_group_id or 0)}:
+                send(chat, "Отвязать группу может только владелец бота.")
+            else:
+                set_setting("stats_group_id", None)
+                send(chat, "Группа отвязана. Отчёты снова будут приходить в личный чат с ботом.")
+        elif command in {"/stats", "/stats_file"}:
+            sender_id = m.get("from", {}).get("id")
+            try:
+                bound_group_id = get_setting("stats_group_id")
+                bound_group_id = int(bound_group_id) if bound_group_id else None
+            except Exception as e:
+                print("Statistics settings error:", type(e).__name__, flush=True)
+                send(chat, "Не удалось прочитать настройки статистики.")
+                return
+            allowed_chats = {PRACTITIONER_CHAT_ID}
+            if bound_group_id is not None:
+                allowed_chats.add(bound_group_id)
+            if sender_id != PRACTITIONER_CHAT_ID or chat not in allowed_chats:
+                send(chat, "Эта команда доступна владельцу бота в личном чате или привязанной группе.")
+                return
+            destination = bound_group_id if bound_group_id is not None else PRACTITIONER_CHAT_ID
+            if chat == bound_group_id:
+                destination = chat
+            try:
+                if command == "/stats":
+                    send_long(destination, daily_stats_text())
+                else:
+                    for filename, caption, content in stats_export_files():
+                        send_document(destination, filename, content, caption)
+                if destination != chat:
+                    send(chat, "Отчёт отправлен в привязанную группу.")
+            except Exception as e:
+                print("Statistics read error:", type(e).__name__, flush=True)
+                send(chat, "Не удалось подготовить или отправить отчёт. Проверьте доступность хранилища и группы.")
+        elif command == "/booked":
+            sender_id = m.get("from", {}).get("id")
+            bound_group_id = get_setting("stats_group_id")
+            allowed_chats = {PRACTITIONER_CHAT_ID}
+            if bound_group_id:
+                allowed_chats.add(int(bound_group_id))
+            if sender_id != PRACTITIONER_CHAT_ID or chat not in allowed_chats:
+                send(chat, "Эта команда доступна владельцу бота в личном чате или привязанной группе.")
+                return
+            parts = txt.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                send(chat, "Формат: /booked Telegram_ID. ID можно взять из /stats.")
+            elif mark_booked(int(parts[1])):
+                send(chat, "Запись отмечена как подтверждённая и больше не будет в списке незаписавшихся.")
+            else:
+                send(chat, "Активная запись с таким Telegram ID не найдена.")
+        elif command == "/delete_me":
+            sessions.pop(chat, None)
+            forget_person(chat)
+            send(chat, "Личная запись со статистическими данными удалена. Общие счётчики без привязки к пользователям остаются. Текущий опрос остановлен; ответы удалены.")
+        elif command == "/cancel":
+            had_session = sessions.pop(chat, None) is not None
+            if had_session:
+                track_event(chat, "test_cancelled", "test_cancelled")
+                send(chat,"Опрос остановлен; ответы удалены. /start — начать заново.")
+            else:
+                send(chat,"Сейчас нет активного опроса. /start — открыть меню.")
     elif "callback_query" in update:
         q=update["callback_query"]; chat=q["message"]["chat"]["id"]; data=q["data"]
         call("answerCallbackQuery",{"callback_query_id":q["id"]})
-        if data=="menu":
-            sessions.pop(chat,None)
-            send(chat,"Выберите опросник:", {"inline_keyboard":[[{"text":"О депрессивных симптомах","callback_data":"start:d"}],[{"text":"Тревога","callback_data":"start:a"}]]})
+        if data.startswith("analytics:yes:"):
+            source = data.split(":", 2)[2]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", source):
+                source = "other"
+            user = q.get("from", {})
+            user.setdefault("id", chat)
+            analytics_opt_in.add(chat)
+            journeys[chat] = {
+                "source": source,
+                "stage": "started",
+                "user": user,
+                "expires_at": int(time.time()) + RETENTION_SECONDS,
+            }
+            track_event(chat, "start", "started")
+            send_menu(chat)
+        elif data == "analytics:no":
+            forget_person(chat)
+            send_menu(chat, "Хорошо, статистику не учитываем. Выберите опросник или запись:")
+        elif data=="menu":
+            had_session = sessions.pop(chat,None) is not None
+            current_stage = "test_cancelled" if had_session else journeys.get(chat, {}).get("stage", "started")
+            if had_session:
+                track_event(chat, "test_cancelled", "test_cancelled")
+            track_event(chat, "menu_opened", current_stage)
+            send_menu(chat)
+        elif data == "booking":
+            track_event(chat, "booking_intent", "booking_clicked")
+            send(chat, "Запись проходит в личном чате. Нажмите кнопку, чтобы написать Ирине.", {
+                "inline_keyboard":[[{"text":"Написать Ирине","url":CONTACT}]]
+            })
         elif data.startswith("start:"):
             kind=data.split(":")[1]
+            if kind not in ("d", "a"):
+                return
             send(chat,"Выберите режим. Если согласитесь на передачу, Ирине будут отправлены ваш результат, баллы и Telegram ID для ответа. Это чувствительные данные о здоровье. Можно пройти опрос без передачи результата.", {"inline_keyboard":[[{"text":"Согласен(на), отправить Ирине","callback_data":f"consent:{kind}"}],[{"text":"Только мне, без отправки","callback_data":f"private:{kind}"}]]})
         elif data.startswith("consent:"):
-            begin(chat, data.split(":")[1], True, q.get("from", {}))
+            kind = data.split(":")[1]
+            if kind in ("d", "a"):
+                begin(chat, kind, True, q.get("from", {}))
         elif data.startswith("private:"):
-            begin(chat, data.split(":")[1], False, q.get("from", {}))
+            kind = data.split(":")[1]
+            if kind in ("d", "a"):
+                begin(chat, kind, False, q.get("from", {}))
         elif data.startswith("ans:") and chat in sessions:
             s=sessions[chat]; choice=int(data.split(":")[1])
+            touch_journey(chat, "test_started")
             s["answers"].append(choice); s["index"]+=1
             if s["index"]>=21: result(chat)
             else: ask(chat)
 
 def main():
+    try:
+        init_stats_db()
+    except Exception as e:
+        print("Statistics initialization error:", type(e).__name__, flush=True)
     me=call("getMe"); print("Polling bot:",me["result"].get("username","(unknown)"),flush=True)
     offset=0
+    last_cleanup = 0
     while True:
         try:
+            if time.time() - last_cleanup >= 3600:
+                try:
+                    delete_expired_people()
+                except Exception as e:
+                    print("Statistics cleanup error:", type(e).__name__, flush=True)
+                last_cleanup = time.time()
             updates=call("getUpdates",{"timeout":30,"offset":offset,"allowed_updates":json.dumps(["message","callback_query"])})
             for u in updates.get("result",[]):
                 offset=u["update_id"]+1
