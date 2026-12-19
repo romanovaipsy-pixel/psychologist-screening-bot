@@ -82,7 +82,7 @@ class ScreeningBotTests(unittest.TestCase):
         self.assertIn("без статистики", text)
         choices = [row[0] for row in markup["inline_keyboard"]]
         self.assert_consultation_link(choices[0])
-        self.assertEqual([x["callback_data"] for x in choices[1:]], ["start:a", "start:d"])
+        self.assertEqual([x["callback_data"] for x in choices[3:]], ["start:a", "start:d"])
 
     def test_returning_user_keeps_existing_consent_and_can_open_menu(self):
         message = {"message": {"chat": {"id": 99}, "text": "/start"}}
@@ -101,6 +101,27 @@ class ScreeningBotTests(unittest.TestCase):
         self.assertEqual(parse_qs(url.query), {
             "text": ["Здравствуйте, Ирина! Хочу записаться на консультацию."]
         })
+
+    def test_diagnostic_menu_options_open_distinct_generic_drafts(self):
+        with patch.object(bot, "send") as send, patch.object(bot, "call") as api:
+            bot.send_menu(99)
+        _, prompt, markup = send.call_args.args
+        self.assertIn("внимания, памяти и мышления", prompt)
+        self.assertIn("структурированное интервью об организации личности", prompt)
+        options = [row[0] for row in markup["inline_keyboard"]]
+        expected = (
+            ("Патопсихологическая диагностика", "патопсихологическую диагностику"),
+            ("Интервью STIPO-R о личности", "интервью STIPO-R"),
+        )
+        for button, (label, draft_phrase) in zip(options[1:3], expected, strict=True):
+            self.assertEqual(button["text"], label)
+            self.assertNotIn("callback_data", button)
+            url = urlsplit(button["url"])
+            self.assertEqual(url._replace(query="").geturl(), bot.CONTACT)
+            self.assertEqual(set(parse_qs(url.query)), {"text"})
+            self.assertIn(draft_phrase, parse_qs(url.query)["text"][0])
+            self.assertIn("можно ли у вас пройти", parse_qs(url.query)["text"][0])
+        api.assert_not_called()
 
     def test_both_results_offer_an_editable_chat_draft_without_private_data(self):
         for kind in ("a", "d"):
