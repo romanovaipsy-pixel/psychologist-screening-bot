@@ -531,10 +531,8 @@ def keyboard(options, prefix):
     }
 
 WELCOME = (
-    "Здравствуйте! Я Ирина Романова, психолог. Здесь можно пройти опросник "
-    "о своём состоянии или написать мне о консультации.\n\n"
-    "Опросники не ставят диагноз и не заменяют консультацию. "
-    "Ответы удаляются после завершения или отмены."
+    "Здравствуйте! Я Ирина Романова, психолог. Здесь можно пройти опросник, "
+    "узнать о диагностике или написать мне о консультации."
 )
 MENU_PROMPT = "Что вы хотите сделать?"
 
@@ -588,13 +586,36 @@ def send_diagnostic_details(chat, kind):
     ]})
 
 
-def send_menu(chat, prompt=MENU_PROMPT):
+def send_menu(chat, prompt=MENU_PROMPT, source="direct"):
     send(chat, prompt, {"inline_keyboard":[
         [consultation_button()],
         [{"text": DIAGNOSTIC_DETAILS["patho"][0], "callback_data": "diagnostic:patho"}],
         [{"text": DIAGNOSTIC_DETAILS["stipo"][0], "callback_data": "diagnostic:stipo"}],
         [{"text":"Пройти опросник о тревоге","callback_data":"start:a"}],
         [{"text":"Пройти опросник о снижении настроения","callback_data":"start:d"}],
+        [{"text":"О статистике (необязательно)","callback_data":f"analytics:info:{source}"}],
+    ]})
+
+
+def send_analytics_details(chat, source):
+    enabled = ensure_tracking(chat)
+    title = "Статистика включена." if enabled else "Статистика выключена."
+    text = (
+        f"{title} Пользоваться ботом можно и без неё.\n\n"
+        "Если вы разрешите учёт, Ирина сможет увидеть ваш Telegram ID, имя, @username "
+        "(если есть), источник перехода и этапы использования бота: запуск, начало или завершение "
+        "опросника и отметку о записи, если она внесена. Вид опросника, ответы и баллы "
+        "в статистику не попадают.\n\n"
+        f"Личная запись хранится {RETENTION_DAYS} дней. Удалить её раньше можно командой /delete_me."
+    )
+    choice = (
+        {"text":"Отключить и удалить мою запись","callback_data":"analytics:no"}
+        if enabled else
+        {"text":"Разрешить учёт статистики","callback_data":f"analytics:yes:{source}"}
+    )
+    send(chat, text, {"inline_keyboard":[
+        [{"text":"Назад в меню","callback_data":f"analytics:back:{source}"}],
+        [choice],
     ]})
 
 def begin(chat, kind, share=False, user=None):
@@ -702,21 +723,9 @@ def handle(update):
             if ensure_tracking(chat):
                 # Preserve the original campaign source and existing consent until its expiry.
                 track_event(chat, "start", journeys[chat]["stage"])
-                send_menu(chat, f"С возвращением! {MENU_PROMPT}")
+                send_menu(chat, f"С возвращением! {MENU_PROMPT}", source=source)
                 return
-            send(
-                chat,
-                WELCOME + "\n\n"
-                "Можно продолжить без статистики. Если вы согласитесь, я увижу ваш Telegram ID, "
-                "имя и @username, источник перехода и этап: запуск, начало или завершение опросника "
-                "либо нажатие кнопки записи. Вид опросника, ответы и баллы в статистику не попадают. "
-                f"Запись хранится {RETENTION_DAYS} дней. Удалить её раньше можно командой /delete_me.",
-                {"inline_keyboard":[
-                    [{"text":"Продолжить без статистики","callback_data":"analytics:no"}],
-                    [{"text":"Разрешить учёт статистики","callback_data":f"analytics:yes:{source}"}],
-                    [consultation_button()],
-                ]},
-            )
+            send_menu(chat, WELCOME, source=source)
         elif command == "/bind_stats_group":
             sender_id = m.get("from", {}).get("id")
             chat_type = m["chat"].get("type")
@@ -804,7 +813,14 @@ def handle(update):
     elif "callback_query" in update:
         q=update["callback_query"]; chat=q["message"]["chat"]["id"]; data=q["data"]
         call("answerCallbackQuery",{"callback_query_id":q["id"]})
-        if data.startswith("analytics:yes:"):
+        if data.startswith("analytics:info:"):
+            send_analytics_details(chat, start_source("/start " + data.split(":", 2)[2]))
+        elif data.startswith("analytics:back:"):
+            send_menu(chat, source=start_source("/start " + data.split(":", 2)[2]))
+        elif data.startswith("analytics:yes:"):
+            if ensure_tracking(chat):
+                send_menu(chat)
+                return
             source = data.split(":", 2)[2]
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", source):
                 source = "other"
