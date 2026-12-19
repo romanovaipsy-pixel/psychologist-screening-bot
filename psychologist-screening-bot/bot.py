@@ -539,9 +539,20 @@ WELCOME = (
 MENU_PROMPT = "Что вы хотите сделать?"
 
 
+def contact_button(label, draft):
+    query = urllib.parse.urlencode({"text": draft}, quote_via=urllib.parse.quote)
+    return {"text": label, "url": f"{CONTACT}?{query}"}
+
+
+def consultation_button():
+    return contact_button(
+        "Написать о консультации", "Здравствуйте, Ирина! Хочу записаться на консультацию."
+    )
+
+
 def send_menu(chat, prompt=MENU_PROMPT):
     send(chat, prompt, {"inline_keyboard":[
-        [{"text":"Написать о консультации","callback_data":"booking"}],
+        [consultation_button()],
         [{"text":"Пройти опросник о тревоге","callback_data":"start:a"}],
         [{"text":"Пройти опросник о снижении настроения","callback_data":"start:d"}],
     ]})
@@ -582,6 +593,7 @@ def anxiety_level(score):
 def result(chat):
     s=sessions.pop(chat); score=sum(s["answers"]); kind=s["kind"]
     track_event(chat, "test_completed", "test_completed")
+    needs_urgent_help = kind == "d" and s["answers"][8] > 0
     if kind=="d":
         if score<=9: level="по ключу этой версии — отсутствие депрессивных симптомов"
         elif score<=15: level="по ключу этой версии — легкий уровень"
@@ -589,7 +601,7 @@ def result(chat):
         elif score<=29: level="по ключу этой версии — выраженный уровень"
         else: level="по ключу этой версии — высокий уровень"
         text=f"Опрос завершён. Результат: {level}. Это не диагноз; результат важно обсуждать с квалифицированным специалистом."
-        if s["answers"][8]>0:
+        if needs_urgent_help:
             text += "\n\nВы отметили мысли о самоубийстве. Пожалуйста, не оставайтесь с этим в одиночестве: свяжитесь сейчас с человеком, которому доверяете, и обратитесь за срочной помощью в вашей стране или в ближайшее отделение неотложной помощи. Если опасность непосредственная — звоните в местную экстренную службу."
     else:
         level=anxiety_level(score)
@@ -627,11 +639,18 @@ def result(chat):
                 }]]
             }, ensure_ascii=False)
         })
-    text += "\n\nЕсли хотите, можно записаться на разбор результата."
-    send(chat,text,{"inline_keyboard":[
-        [{"text":"Записаться на разбор результатов","callback_data":"booking"}],
-        [{"text":"Пройти другой опрос","callback_data":"menu"}],
-    ]})
+    buttons = [[{"text": "Вернуться в меню", "callback_data": "menu"}]]
+    if not needs_urgent_help:
+        text += (
+            "\n\nЕсли хотите понять, что этот результат может значить именно для вас, "
+            "напишите мне. Обсудим, что совпадает с вашим опытом и с чем вам хотелось бы разобраться. "
+            "Чтобы начать разговор, присылать баллы не обязательно."
+        )
+        buttons.insert(0, [contact_button(
+            "Обсудить результат с Ириной",
+            "Здравствуйте, Ирина! Хочу обсудить результат опросника из вашего бота."
+        )])
+    send(chat, text, {"inline_keyboard": buttons})
 
 def handle(update):
     if "message" in update:
@@ -655,6 +674,7 @@ def handle(update):
                 {"inline_keyboard":[
                     [{"text":"Продолжить без статистики","callback_data":"analytics:no"}],
                     [{"text":"Разрешить учёт статистики","callback_data":f"analytics:yes:{source}"}],
+                    [consultation_button()],
                 ]},
             )
         elif command == "/bind_stats_group":
