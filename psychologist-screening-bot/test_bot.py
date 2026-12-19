@@ -102,26 +102,53 @@ class ScreeningBotTests(unittest.TestCase):
             "text": ["Здравствуйте, Ирина! Хочу записаться на консультацию."]
         })
 
-    def test_diagnostic_menu_options_open_distinct_generic_drafts(self):
-        with patch.object(bot, "send") as send, patch.object(bot, "call") as api:
+    def test_diagnostic_options_in_main_menu_open_internal_screens(self):
+        with patch.object(bot, "send") as send:
             bot.send_menu(99)
-        _, prompt, markup = send.call_args.args
-        self.assertIn("внимания, памяти и мышления", prompt)
-        self.assertIn("структурированное интервью об организации личности", prompt)
-        options = [row[0] for row in markup["inline_keyboard"]]
+        _, _, markup = send.call_args.args
+        self.assertEqual(markup["inline_keyboard"][1:3], [
+            [{"text": "Патопсихологическая диагностика", "callback_data": "diagnostic:patho"}],
+            [{"text": "Интервью STIPO-R о личности", "callback_data": "diagnostic:stipo"}],
+        ])
+
+    def test_diagnostic_screen_describes_format_and_opens_generic_draft(self):
         expected = (
-            ("Патопсихологическая диагностика", "патопсихологическую диагностику"),
-            ("Интервью STIPO-R о личности", "интервью STIPO-R"),
+            ("patho", "патопсихологическую диагностику", ("восприятие", "внимание", "память", "мышление",
+             "эмоциональной и волевой", "беседа и психологические задания")),
+            ("stipo", "интервью STIPO-R", ("структурированное интервью", "привести примеры")),
         )
-        for button, (label, draft_phrase) in zip(options[1:3], expected, strict=True):
-            self.assertEqual(button["text"], label)
-            self.assertNotIn("callback_data", button)
-            url = urlsplit(button["url"])
+        for kind, draft_phrase, required in expected:
+            with self.subTest(kind=kind), patch.object(bot, "send") as send, patch.object(
+                bot, "call"
+            ) as api, patch.object(bot, "track_event") as track:
+                bot.handle({"callback_query": {
+                    "id": "test", "message": {"chat": {"id": 99}}, "data": f"diagnostic:{kind}"
+                }})
+            chat, description, markup = send.call_args.args
+            self.assertEqual(chat, 99)
+            for phrase in required:
+                self.assertIn(phrase, description)
+            buttons = markup["inline_keyboard"]
+            self.assertEqual(buttons[0][0]["text"], "Написать Ирине")
+            url = urlsplit(buttons[0][0]["url"])
             self.assertEqual(url._replace(query="").geturl(), bot.CONTACT)
             self.assertEqual(set(parse_qs(url.query)), {"text"})
             self.assertIn(draft_phrase, parse_qs(url.query)["text"][0])
-            self.assertIn("можно ли у вас пройти", parse_qs(url.query)["text"][0])
-        api.assert_not_called()
+            self.assertEqual(buttons[1][0]["callback_data"], "diagnostic:back")
+            api.assert_called_once_with("answerCallbackQuery", {"callback_query_id": "test"})
+            track.assert_not_called()
+
+    def test_back_from_diagnostic_details_preserves_an_existing_questionnaire(self):
+        session = {"answers": [1]}
+        with patch.dict(bot.sessions, {99: session}), patch.object(bot, "call"), patch.object(
+            bot, "send_menu"
+        ) as menu, patch.object(bot, "track_event") as track:
+            bot.handle({"callback_query": {
+                "id": "test", "message": {"chat": {"id": 99}}, "data": "diagnostic:back"
+            }})
+            self.assertEqual(bot.sessions[99], session)
+        menu.assert_called_once_with(99)
+        track.assert_not_called()
 
     def test_both_results_offer_an_editable_chat_draft_without_private_data(self):
         for kind in ("a", "d"):
