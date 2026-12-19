@@ -530,11 +530,20 @@ def keyboard(options, prefix):
         ]
     }
 
-def send_menu(chat, prompt="Выберите опросник или запись:"):
+WELCOME = (
+    "Здравствуйте! Я Ирина Романова, психолог. Здесь можно пройти опросник "
+    "о своём состоянии или написать мне о консультации.\n\n"
+    "Опросники не ставят диагноз и не заменяют консультацию. "
+    "Ответы удаляются после завершения или отмены."
+)
+MENU_PROMPT = "Что вы хотите сделать?"
+
+
+def send_menu(chat, prompt=MENU_PROMPT):
     send(chat, prompt, {"inline_keyboard":[
-        [{"text":"Опросник о депрессивных симптомах","callback_data":"start:d"}],
-        [{"text":"Опросник тревоги","callback_data":"start:a"}],
-        [{"text":"Записаться к психологу","callback_data":"booking"}],
+        [{"text":"Написать о консультации","callback_data":"booking"}],
+        [{"text":"Пройти опросник о тревоге","callback_data":"start:a"}],
+        [{"text":"Пройти опросник о снижении настроения","callback_data":"start:d"}],
     ]})
 
 def begin(chat, kind, share=False, user=None):
@@ -634,15 +643,18 @@ def handle(update):
             if ensure_tracking(chat):
                 # Preserve the original campaign source and existing consent until its expiry.
                 track_event(chat, "start", journeys[chat]["stage"])
-                send_menu(chat, "Здравствуйте! Выберите опросник или запись:")
+                send_menu(chat, f"С возвращением! {MENU_PROMPT}")
                 return
             send(
                 chat,
-                "Здравствуйте! Здесь можно пройти скрининговые опросники. Это не диагноз и не замена консультации. Ответы обрабатываются во время прохождения и удаляются после завершения или отмены.\n\n"
-                f"Статистика включается только с вашего согласия. Ирина увидит Telegram ID, имя/@username, источник перехода и этап: запуск, начало/завершение опроса или нажатие записи. Вид опросника, ответы и баллы в статистике не сохраняются. Запись хранится {RETENTION_DAYS} дней с момента согласия; /delete_me удалит личную запись раньше. Можно продолжить без статистики.",
+                WELCOME + "\n\n"
+                "Можно продолжить без статистики. Если вы согласитесь, я увижу ваш Telegram ID, "
+                "имя и @username, источник перехода и этап: запуск, начало или завершение опросника "
+                "либо нажатие кнопки записи. Вид опросника, ответы и баллы в статистику не попадают. "
+                f"Запись хранится {RETENTION_DAYS} дней. Удалить её раньше можно командой /delete_me.",
                 {"inline_keyboard":[
-                    [{"text":"Согласен(на) на учёт моих данных","callback_data":f"analytics:yes:{source}"}],
-                    [{"text":"Без статистики / удалить мою запись","callback_data":"analytics:no"}],
+                    [{"text":"Продолжить без статистики","callback_data":"analytics:no"}],
+                    [{"text":"Разрешить учёт статистики","callback_data":f"analytics:yes:{source}"}],
                 ]},
             )
         elif command == "/bind_stats_group":
@@ -749,7 +761,7 @@ def handle(update):
             send_menu(chat)
         elif data == "analytics:no":
             forget_person(chat)
-            send_menu(chat, "Хорошо, статистику не учитываем. Выберите опросник или запись:")
+            send_menu(chat, f"Продолжаем без статистики. {MENU_PROMPT}")
         elif data=="menu":
             had_session = sessions.pop(chat,None) is not None
             current_stage = "test_cancelled" if had_session else journeys.get(chat, {}).get("stage", "started")
