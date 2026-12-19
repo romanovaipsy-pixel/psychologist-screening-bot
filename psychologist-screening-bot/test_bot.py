@@ -47,24 +47,51 @@ class ScreeningBotTests(unittest.TestCase):
             bot.handle({"message": {"chat": {"id": 99}, "text": "/cancel"}})
         self.assertNotIn(99, bot.sessions)
 
-    def test_first_start_explains_purpose_and_offers_no_tracking_first(self):
+    def test_first_start_opens_menu_without_prompting_for_analytics(self):
         message = {"message": {"chat": {"id": 99}, "text": "/start ig_story"}}
         with patch.object(bot, "send") as send, patch.object(
             bot, "ensure_tracking", return_value=False
-        ), patch.object(bot, "track_event") as track:
+        ), patch.object(bot, "track_event") as track, patch.object(bot, "save_person") as save:
             bot.handle(message)
-
         chat, text, markup = send.call_args.args
         self.assertEqual(chat, 99)
         self.assertIn("Я Ирина Романова, психолог", text)
-        self.assertIn("не ставят диагноз", text)
-        self.assertIn("/delete_me", text)
+        self.assertNotIn("Telegram ID", text)
+        self.assertNotIn("/delete_me", text)
         choices = [row[0] for row in markup["inline_keyboard"]]
-        self.assertEqual(
-            [x["callback_data"] for x in choices[:2]], ["analytics:no", "analytics:yes:ig_story"]
-        )
-        self.assert_consultation_link(choices[2])
+        self.assert_consultation_link(choices[0])
+        self.assertEqual(choices[-1], {
+            "text": "О статистике (необязательно)", "callback_data": "analytics:info:ig_story"
+        })
         track.assert_not_called()
+        save.assert_not_called()
+
+    def test_optional_analytics_details_preserve_source_and_allow_exit(self):
+        with patch.object(bot, "call"), patch.object(bot, "send") as send, patch.object(
+            bot, "ensure_tracking", return_value=False
+        ), patch.object(bot, "track_event") as track, patch.object(bot, "save_person") as save:
+            bot.handle({"callback_query": {
+                "id": "test", "message": {"chat": {"id": 99}}, "data": "analytics:info:ig_story"
+            }})
+            _, text, markup = send.call_args.args
+            for phrase in ("Статистика выключена", "Telegram ID", "/delete_me", "ответы и баллы"):
+                self.assertIn(phrase, text)
+            self.assertEqual([row[0]["callback_data"] for row in markup["inline_keyboard"]],
+                             ["analytics:back:ig_story", "analytics:yes:ig_story"])
+            bot.handle({"callback_query": {
+                "id": "test", "message": {"chat": {"id": 99}}, "data": "analytics:back:ig_story"
+            }})
+            self.assertEqual(send.call_args.args[2]["inline_keyboard"][-1][0]["callback_data"],
+                             "analytics:info:ig_story")
+        track.assert_not_called()
+        save.assert_not_called()
+
+    def test_enabled_analytics_offer_opt_out_instead_of_new_consent(self):
+        with patch.object(bot, "ensure_tracking", return_value=True), patch.object(bot, "send") as send:
+            bot.send_analytics_details(99, "direct")
+        self.assertIn("Статистика включена", send.call_args.args[1])
+        self.assertEqual(send.call_args.args[2]["inline_keyboard"][1][0]["callback_data"],
+                         "analytics:no")
 
     def test_no_tracking_opens_all_three_menu_options(self):
         callback = {"callback_query": {
@@ -82,7 +109,7 @@ class ScreeningBotTests(unittest.TestCase):
         self.assertIn("без статистики", text)
         choices = [row[0] for row in markup["inline_keyboard"]]
         self.assert_consultation_link(choices[0])
-        self.assertEqual([x["callback_data"] for x in choices[3:]], ["start:a", "start:d"])
+        self.assertEqual([x["callback_data"] for x in choices[3:5]], ["start:a", "start:d"])
 
     def test_returning_user_keeps_existing_consent_and_can_open_menu(self):
         message = {"message": {"chat": {"id": 99}, "text": "/start"}}
