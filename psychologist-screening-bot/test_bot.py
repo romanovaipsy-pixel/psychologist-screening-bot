@@ -1,6 +1,7 @@
 import os
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 os.environ.setdefault("BOT_TOKEN", "test-token")
 import bot
@@ -58,8 +59,11 @@ class ScreeningBotTests(unittest.TestCase):
         self.assertIn("Я Ирина Романова, психолог", text)
         self.assertIn("не ставят диагноз", text)
         self.assertIn("/delete_me", text)
-        choices = [row[0]["callback_data"] for row in markup["inline_keyboard"]]
-        self.assertEqual(choices, ["analytics:no", "analytics:yes:ig_story"])
+        choices = [row[0] for row in markup["inline_keyboard"]]
+        self.assertEqual(
+            [x["callback_data"] for x in choices[:2]], ["analytics:no", "analytics:yes:ig_story"]
+        )
+        self.assert_consultation_link(choices[2])
         track.assert_not_called()
 
     def test_no_tracking_opens_all_three_menu_options(self):
@@ -76,8 +80,9 @@ class ScreeningBotTests(unittest.TestCase):
         chat, text, markup = send.call_args.args
         self.assertEqual(chat, 99)
         self.assertIn("без статистики", text)
-        choices = [row[0]["callback_data"] for row in markup["inline_keyboard"]]
-        self.assertEqual(choices, ["booking", "start:a", "start:d"])
+        choices = [row[0] for row in markup["inline_keyboard"]]
+        self.assert_consultation_link(choices[0])
+        self.assertEqual([x["callback_data"] for x in choices[1:]], ["start:a", "start:d"])
 
     def test_returning_user_keeps_existing_consent_and_can_open_menu(self):
         message = {"message": {"chat": {"id": 99}, "text": "/start"}}
@@ -87,7 +92,53 @@ class ScreeningBotTests(unittest.TestCase):
             bot.handle(message)
         track.assert_called_once_with(99, "start", "started")
         self.assertIn("С возвращением", send.call_args.args[1])
-        self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"], "booking")
+        self.assert_consultation_link(send.call_args.args[2]["inline_keyboard"][0][0])
+
+    def assert_consultation_link(self, button):
+        self.assertNotIn("callback_data", button)
+        url = urlsplit(button["url"])
+        self.assertEqual(url._replace(query="").geturl(), bot.CONTACT)
+        self.assertEqual(parse_qs(url.query), {
+            "text": ["Здравствуйте, Ирина! Хочу записаться на консультацию."]
+        })
+
+    def test_both_results_offer_an_editable_chat_draft_without_private_data(self):
+        for kind in ("a", "d"):
+            with self.subTest(kind=kind), patch.object(bot, "send") as send, patch.object(
+                bot, "call"
+            ) as api, patch.object(bot, "track_event"):
+                bot.sessions[123] = {
+                    "kind": kind, "answers": [0] * 21, "share": False, "user_id": 123
+                }
+                bot.result(123)
+                _, text, markup = send.call_args.args
+                self.assertIn("присылать баллы не обязательно", text)
+                button = markup["inline_keyboard"][0][0]
+                self.assertEqual(button["text"], "Обсудить результат с Ириной")
+                url = urlsplit(button["url"])
+                self.assertEqual(url._replace(query="").geturl(), bot.CONTACT)
+                self.assertEqual(parse_qs(url.query), {
+                    "text": [
+                        "Здравствуйте, Ирина! Хочу обсудить результат опросника из вашего бота."
+                    ]
+                })
+                api.assert_not_called()
+
+    def test_urgent_guidance_has_no_consultation_prompt(self):
+        answers = [0] * 21
+        answers[8] = 1
+        bot.sessions[123] = {"kind": "d", "answers": answers, "share": False}
+        with patch.object(bot, "send") as send, patch.object(
+            bot, "call"
+        ) as api, patch.object(bot, "track_event"):
+            bot.result(123)
+        _, text, markup = send.call_args.args
+        self.assertIn("обратитесь за срочной помощью", text)
+        self.assertNotIn("напишите мне", text)
+        self.assertEqual(
+            markup["inline_keyboard"], [[{"text": "Вернуться в меню", "callback_data": "menu"}]]
+        )
+        api.assert_not_called()
 
 
 if __name__ == "__main__":
