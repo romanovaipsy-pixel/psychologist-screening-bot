@@ -41,6 +41,52 @@ class ScreeningBotTests(unittest.TestCase):
                     self.assertIn("Telegram ID: 123", payload["text"])
                     self.assertIn("Баллы: 0", payload["text"])
 
+    def test_only_current_question_advances_and_result_follows_all_answers(self):
+        def click(data):
+            bot.handle({"callback_query": {
+                "id": "test", "message": {"chat": {"id": 123}}, "data": data
+            }})
+        for kind, prefix in (("a", "Симптом"), ("d", "Вопрос")):
+            with self.subTest(kind=kind), patch.dict(bot.sessions, {}, clear=True), patch.object(
+                bot, "send"
+            ) as send, patch.object(bot, "call"), patch.object(
+                bot, "track_event"
+            ) as track, patch.object(bot, "touch_journey"):
+                click(f"private:{kind}")
+                old_run = send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"]
+                click(f"private:{kind}")
+                click(old_run)
+                click("ans:0")
+                self.assertEqual(bot.sessions[123]["answers"], [])
+                expected = []
+                for index in range(21):
+                    _, text, markup = send.call_args.args
+                    self.assertTrue(text.startswith(f"{prefix} {index + 1} из 21"))
+                    choice = 0 if index == 8 else index % 4
+                    data = markup["inline_keyboard"][choice // 2][choice % 2]["callback_data"]
+                    click(data[:-1] + "9")
+                    self.assertEqual(bot.sessions[123]["answers"], expected)
+                    click(data)
+                    expected.append(choice)
+                    call_count = send.call_count
+                    click(data)
+                    click(data)
+                    self.assertEqual(send.call_count, call_count)
+                    if index < 20:
+                        self.assertEqual(bot.sessions[123]["answers"], expected)
+                self.assertNotIn(123, bot.sessions)
+                self.assertTrue(send.call_args.args[1].startswith("Опрос завершён."))
+                self.assertEqual(len([c for c in track.call_args_list if c.args[1] == "test_completed"]), 1)
+
+    def test_incomplete_anxiety_result_is_not_sent(self):
+        with patch.dict(bot.sessions, {123: {"kind": "a", "index": 20, "answers": [1] * 20}}), patch.object(
+            bot, "send"
+        ) as send, patch.object(bot, "track_event") as track:
+            bot.result(123)
+            self.assertIn(123, bot.sessions)
+            send.assert_not_called()
+            track.assert_not_called()
+
     def test_cancel_discards_in_memory_session(self):
         bot.sessions[99] = {"answers": [1]}
         with patch.object(bot, "send"):
