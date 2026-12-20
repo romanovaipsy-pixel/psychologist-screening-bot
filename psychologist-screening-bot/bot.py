@@ -623,6 +623,7 @@ def begin(chat, kind, share=False, user=None):
     user = user or {}
     sessions[chat] = {
         "kind": kind,
+        "run_id": secrets.token_hex(8),
         "index": 0,
         "answers": [],
         "share": share,
@@ -644,7 +645,7 @@ def ask(chat):
         choices = BAI_CHOICES
         prompt = f"Симптом {i+1} из 21: {BAI_ITEMS[i]}\nНасколько он беспокоил вас?"
     options_text = "\n".join(f"{number}. {choice}" for number, choice in enumerate(choices))
-    send(chat, f"{prompt}\n\n{options_text}", keyboard(("0", "1", "2", "3"), "ans"))
+    send(chat, f"{prompt}\n\n{options_text}", keyboard(("0", "1", "2", "3"), f"ans:{s['run_id']}:{i}"))
 
 def anxiety_level(score):
     if score <= 21: return "незначительный уровень тревоги по ключу этой версии"
@@ -652,7 +653,15 @@ def anxiety_level(score):
     return "высокая тревога по ключу этой версии"
 
 def result(chat):
-    s=sessions.pop(chat); score=sum(s["answers"]); kind=s["kind"]
+    s = sessions.get(chat)
+    if not s:
+        return
+    questions = BDI if s["kind"] == "d" else BAI_ITEMS
+    if len(s["answers"]) != len(questions):
+        return
+    sessions.pop(chat)
+    score = sum(s["answers"])
+    kind = s["kind"]
     track_event(chat, "test_completed", "test_completed")
     needs_urgent_help = kind == "d" and s["answers"][8] > 0
     if kind=="d":
@@ -870,11 +879,24 @@ def handle(update):
             if kind in ("d", "a"):
                 begin(chat, kind, False, q.get("from", {}))
         elif data.startswith("ans:") and chat in sessions:
-            s=sessions[chat]; choice=int(data.split(":")[1])
+            s = sessions[chat]
+            # Only the current question from this questionnaire run can advance it.
+            parts = data.split(":")
+            if (
+                len(parts) != 4
+                or parts[1] != s["run_id"]
+                or parts[2] != str(s["index"])
+                or parts[3] not in {"0", "1", "2", "3"}
+            ):
+                return
             touch_journey(chat, "test_started")
-            s["answers"].append(choice); s["index"]+=1
-            if s["index"]>=21: result(chat)
-            else: ask(chat)
+            s["answers"].append(int(parts[3]))
+            s["index"] += 1
+            questions = BDI if s["kind"] == "d" else BAI_ITEMS
+            if s["index"] == len(questions):
+                result(chat)
+            else:
+                ask(chat)
 
 def main():
     try:
